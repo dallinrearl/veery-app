@@ -18,6 +18,7 @@ export default function LockScreen({
   const [wrong, setWrong] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [lockedOut, setLockedOut] = useState(false);
+  const [signOutFailed, setSignOutFailed] = useState(false);
   const [attemptsRemaining, setAttemptsRemaining] = useState(null);
   const [biometricSupported, setBiometricSupported] = useState(false);
   const [biometricAttempting, setBiometricAttempting] = useState(false);
@@ -66,13 +67,35 @@ export default function LockScreen({
 
   // Auto-prompt Face ID once, when biometrics are supported + the user has
   // opted in. If they cancel or it fails, they can tap the button to retry
-  // or just enter the PIN.
+  // or just enter the PIN. The app locks as it goes to the background, so
+  // this screen can mount while backgrounded; wait until it's active, since
+  // iOS rejects a biometric prompt from a background app.
   useEffect(() => {
-    if (!faceIdEnabled || !biometricSupported || autoPromptedRef.current) return;
-    autoPromptedRef.current = true;
-    tryBiometric();
+    if (!faceIdEnabled || !biometricSupported) return;
+    const maybePrompt = () => {
+      if (autoPromptedRef.current || AppState.currentState !== 'active') return;
+      autoPromptedRef.current = true;
+      tryBiometric();
+    };
+    maybePrompt();
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'active') maybePrompt();
+    });
+    return () => sub.remove();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [faceIdEnabled, biometricSupported]);
+
+  // Ask App.js to sign out. It resolves false when sign-out failed (e.g.
+  // offline); the PIN is kept in that case, so stay locked and offer a retry.
+  async function runLockout() {
+    if (!onLockout) return;
+    setSignOutFailed(false);
+    let ok = false;
+    try {
+      ok = await onLockout();
+    } catch (_) {}
+    if (!ok) setSignOutFailed(true);
+  }
 
   // If the user backgrounded the app mid-prompt and then came back, iOS may
   // dismiss the system biometric sheet. Re-arm so the next time the lock
@@ -113,7 +136,7 @@ export default function LockScreen({
         setLockedOut(true);
         // Tell App.js to sign the user out so they can re-auth and reset
         // the PIN. Defer one tick so the lockout UI renders first.
-        if (onLockout) setTimeout(onLockout, 1500);
+        setTimeout(runLockout, 1500);
       }
     }
   }
@@ -169,7 +192,9 @@ export default function LockScreen({
           paddingHorizontal: 24,
         }}
       >
-        {lockedOut
+        {lockedOut && signOutFailed
+          ? 'Too many wrong PINs. Connect to the internet to sign out.'
+          : lockedOut
           ? 'Too many wrong PINs. Signing out…'
           : wrong && attemptsRemaining != null && attemptsRemaining <= 3
             ? `Wrong PIN. ${attemptsRemaining} attempt${attemptsRemaining === 1 ? '' : 's'} left.`
@@ -196,6 +221,24 @@ export default function LockScreen({
           />
         ))}
       </View>
+
+      {lockedOut && signOutFailed && (
+        <TouchableOpacity
+          onPress={runLockout}
+          style={{
+            paddingHorizontal: 18,
+            paddingVertical: 10,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: theme.brd2,
+            marginBottom: 20,
+          }}
+        >
+          <Text style={{ color: theme.t3, fontSize: 13, fontWeight: '500' }}>
+            Try again
+          </Text>
+        </TouchableOpacity>
+      )}
 
       {showBiometricButton && (
         <TouchableOpacity
