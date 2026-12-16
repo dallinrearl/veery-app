@@ -103,6 +103,26 @@ export function tagColor(tags, fallback = '#4A6080') {
   return tags && tags[0] ? getTagColor(tags[0]) : fallback;
 }
 
+// Build tel:/sms:/mailto: URLs from contact fields, which can come from
+// untrusted vCards. Returns null when the value isn't a plain phone number
+// or a single email address, so callers never hand iOS an arbitrary URL
+// (extra mailto recipients/body, dialer control codes, etc.).
+export function phoneUrl(scheme, v) {
+  const s = String(v || '').trim();
+  if (!/^[0-9+()\-. ]+$/.test(s)) return null;
+  const digits = s.replace(/[^0-9+]/g, '');
+  if (!/^\+?[0-9]{3,20}$/.test(digits)) return null;
+  return `${scheme}:${digits}`;
+}
+
+export function mailtoUrl(v) {
+  const s = String(v || '').trim();
+  if (!/^[^\s@?&,;:<>"'\/\\]+@[^\s@?&,;:<>"'\/\\]+\.[^\s@?&,;:<>"'\/\\]+$/.test(s)) {
+    return null;
+  }
+  return `mailto:${s}`;
+}
+
 export function fmtPhone(v) {
   const d = (v || '').replace(/\D/g, '').slice(0, 10);
   if (d.length <= 3) return d.length ? '(' + d : d;

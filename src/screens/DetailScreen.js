@@ -37,6 +37,8 @@ import {
   displayKidAge,
   dateObjectIsEmpty,
   DAYS_OF_WEEK,
+  phoneUrl,
+  mailtoUrl,
 } from '../utils/helpers';
 import {
   FREQ,
@@ -276,14 +278,14 @@ export default function DetailScreen({
         {/* Quick Actions */}
         <View style={{ flexDirection: 'row', gap: 6, marginBottom: 18, flexWrap: 'wrap' }}>
           <QBtn label="Log Today" onPress={logToday} />
-          {primaryPhone ? (
-            <QBtn label="Call" onPress={() => Linking.openURL('tel:' + primaryPhone)} />
+          {phoneUrl('tel', primaryPhone) ? (
+            <QBtn label="Call" onPress={() => Linking.openURL(phoneUrl('tel', primaryPhone))} />
           ) : null}
-          {primaryPhone ? (
-            <QBtn label="Text" onPress={() => Linking.openURL('sms:' + primaryPhone)} />
+          {phoneUrl('sms', primaryPhone) ? (
+            <QBtn label="Text" onPress={() => Linking.openURL(phoneUrl('sms', primaryPhone))} />
           ) : null}
-          {primaryEmail ? (
-            <QBtn label="Email" onPress={() => Linking.openURL('mailto:' + primaryEmail)} />
+          {mailtoUrl(primaryEmail) ? (
+            <QBtn label="Email" onPress={() => Linking.openURL(mailtoUrl(primaryEmail))} />
           ) : null}
         </View>
 
@@ -316,7 +318,7 @@ export default function DetailScreen({
                 key={`phone-${i}`}
                 label={p.label || 'Phone'}
                 value={p.value}
-                onPress={p.value ? () => Linking.openURL('tel:' + p.value) : null}
+                onPress={phoneUrl('tel', p.value) ? () => Linking.openURL(phoneUrl('tel', p.value)) : null}
               />
             ))}
             {emails.map((e, i) => (
@@ -324,7 +326,7 @@ export default function DetailScreen({
                 key={`email-${i}`}
                 label={e.label || 'Email'}
                 value={e.value}
-                onPress={e.value ? () => Linking.openURL('mailto:' + e.value) : null}
+                onPress={mailtoUrl(e.value) ? () => Linking.openURL(mailtoUrl(e.value)) : null}
               />
             ))}
           </View>

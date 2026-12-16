@@ -4,6 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { useTheme } from '../styles/theme';
 import { LockIcon } from '../components/Icons';
+import * as secureFaceId from '../lib/secureFaceId';
 
 export default function LockScreen({
   hasPin,
@@ -11,6 +12,7 @@ export default function LockScreen({
   faceIdEnabled,
   onUnlock,
   onLockout,
+  onFaceIdInvalidated,
 }) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
@@ -19,6 +21,7 @@ export default function LockScreen({
   const [verifying, setVerifying] = useState(false);
   const [lockedOut, setLockedOut] = useState(false);
   const [signOutFailed, setSignOutFailed] = useState(false);
+  const [faceIdReset, setFaceIdReset] = useState(false);
   const [attemptsRemaining, setAttemptsRemaining] = useState(null);
   const [biometricSupported, setBiometricSupported] = useState(false);
   const [biometricAttempting, setBiometricAttempting] = useState(false);
@@ -49,13 +52,19 @@ export default function LockScreen({
     if (biometricAttempting) return;
     setBiometricAttempting(true);
     try {
-      const result = await LocalAuthentication.authenticateAsync({
-        promptMessage: 'Unlock Veery',
-        cancelLabel: 'Use PIN',
-        // Don't auto-fallback to device passcode — we have our own PIN.
-        disableDeviceFallback: true,
-      });
-      if (result.success) {
+      // Reads a Keychain item bound to the currently enrolled biometrics
+      // (no device-passcode fallback), so a newly added face can't unlock.
+      const result = await secureFaceId.unlock('Unlock Veery');
+      if (result === 'invalidated') {
+        setFaceIdReset(true);
+        onFaceIdInvalidated?.();
+        return;
+      }
+      if (result === 'ok') {
+        // Unlock immediately, even though iOS reports success while the app
+        // is still 'inactive'. Waiting for 'active' added a visible delay;
+        // the cost is that swiping to the app switcher during the Face ID
+        // checkmark can show contacts (to the person who just passed Face ID).
         onUnlock();
       }
     } catch (_) {
@@ -147,7 +156,7 @@ export default function LockScreen({
     setWrong(false);
   }
 
-  const showBiometricButton = faceIdEnabled && biometricSupported;
+  const showBiometricButton = faceIdEnabled && biometricSupported && !faceIdReset;
 
   return (
     <View
@@ -202,7 +211,9 @@ export default function LockScreen({
               ? 'Wrong PIN. Try again.'
               : verifying
                 ? 'Checking…'
-                : '4 digits'}
+                : faceIdReset
+                  ? 'Face ID settings changed. Enter your PIN, then turn Face ID back on in Security.'
+                  : '4 digits'}
       </Text>
 
       {/* Dots */}

@@ -5,6 +5,7 @@ import {
   SECURE_PIN_SALT_KEY,
   PIN_KEYCHAIN_OPTS,
 } from './secureMigration';
+import * as secureFaceId from './secureFaceId';
 
 const ATTEMPTS_KEY = 'crm-pin-attempts-v1';
 
@@ -75,7 +76,10 @@ export async function verifyPin(rawPin) {
   }
 }
 
+// Also drops the Face ID gate: Face ID is only a shortcut for the PIN, so
+// with no PIN (removed, account switch, reset) it must be set up again.
 export async function clearPin() {
+  await secureFaceId.disable();
   try { await SecureStore.deleteItemAsync(SECURE_PIN_HASH_KEY); } catch (_) {}
   try { await SecureStore.deleteItemAsync(SECURE_PIN_SALT_KEY); } catch (_) {}
   await resetAttempts();

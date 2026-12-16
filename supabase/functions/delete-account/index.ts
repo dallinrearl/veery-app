@@ -59,6 +59,38 @@ Deno.serve(async (req) => {
 
   const admin = createClient(supabaseUrl, serviceKey);
 
+  // 0. Delete rows in the legacy relational tables (currently unused by the
+  // client, but kept in the schema). Their foreign keys live outside the
+  // repo, so don't rely on cascades: clear them explicitly, children first.
+  // contact_interests has no user_id; it's owned through its contact.
+  const { data: contactRows, error: contactIdsErr } = await admin
+    .from('contacts')
+    .select('id')
+    .eq('user_id', userId);
+  if (contactIdsErr) {
+    console.error('delete-account: contact id lookup failed', contactIdsErr);
+    return json({ error: 'Failed to look up contacts: ' + contactIdsErr.message }, 500);
+  }
+  const contactIds = (contactRows || []).map((r: { id: string }) => r.id);
+  // Chunk the IN list so a large address book doesn't blow the URL length.
+  for (let i = 0; i < contactIds.length; i += 200) {
+    const { error } = await admin
+      .from('contact_interests')
+      .delete()
+      .in('contact_id', contactIds.slice(i, i + 200));
+    if (error) {
+      console.error('delete-account: contact_interests delete failed', error);
+      return json({ error: 'Failed to delete contact_interests: ' + error.message }, 500);
+    }
+  }
+  for (const table of ['interactions', 'reminders', 'interests']) {
+    const { error } = await admin.from(table).delete().eq('user_id', userId);
+    if (error) {
+      console.error(`delete-account: ${table} delete failed`, error);
+      return json({ error: `Failed to delete ${table}: ` + error.message }, 500);
+    }
+  }
+
   // 1. Delete the caller's contact rows.
   const { error: contactsErr } = await admin
     .from('contacts')
