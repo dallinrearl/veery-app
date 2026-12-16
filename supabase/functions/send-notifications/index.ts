@@ -207,14 +207,41 @@ Deno.serve(async (req) => {
     return new Response('error loading profiles', { status: 500 });
   }
 
+  // A device token can sit on more than one profile when accounts share a
+  // device (e.g. a sign-out that couldn't clear it). We can't tell which
+  // account is on the device now, so skip shared tokens rather than put one
+  // account's contact names on another account's lock screen. Count across
+  // all profiles, including ones with notifications off.
+  const { data: tokenRows, error: tokErr } = await supabase
+    .from('profiles')
+    .select('expo_push_token')
+    .not('expo_push_token', 'is', null);
+
+  if (tokErr) {
+    console.error('Failed to load push tokens:', tokErr.message);
+    return new Response('error loading push tokens', { status: 500 });
+  }
+
+  const tokenCounts = new Map<string, number>();
+  for (const row of tokenRows || []) {
+    const t = row.expo_push_token as string;
+    tokenCounts.set(t, (tokenCounts.get(t) || 0) + 1);
+  }
+
   const messages: ExpoMessage[] = [];
+  const sentProfileIds: string[] = [];
   let usersConsidered = 0;
   let usersSent = 0;
+  let sharedTokensSkipped = 0;
 
   for (const profile of profiles || []) {
     const token = profile.expo_push_token as string;
     // Skip dev placeholders and obviously invalid tokens.
     if (!token || token === 'dev-no-device' || !token.startsWith('ExponentPushToken')) {
+      continue;
+    }
+    if ((tokenCounts.get(token) || 0) > 1) {
+      sharedTokensSkipped++;
       continue;
     }
 
@@ -311,19 +338,20 @@ Deno.serve(async (req) => {
       sound: 'default',
       data: { type: 'daily_digest' },
     });
+    sentProfileIds.push(profile.id as string);
     usersSent++;
   }
 
   await sendExpoPushBatch(messages);
 
-  // Stamp last-sent on the users we notified (best effort).
-  const sentTokens = messages.map((m) => m.to);
-  if (sentTokens.length > 0) {
+  // Stamp last-sent on the users we notified (best effort). By id, not by
+  // token, so only the profiles we actually sent for are stamped.
+  if (sentProfileIds.length > 0) {
     try {
       await supabase
         .from('profiles')
         .update({ last_notification_sent_at: new Date().toISOString() })
-        .in('expo_push_token', sentTokens);
+        .in('id', sentProfileIds);
     } catch (e) {
       console.error('Failed to stamp last_notification_sent_at:', (e as Error).message);
     }
@@ -332,6 +360,7 @@ Deno.serve(async (req) => {
   const summary = {
     usersConsidered,
     usersSent,
+    sharedTokensSkipped,
     messagesSent: messages.length,
   };
   console.log('send-notifications summary:', JSON.stringify(summary));

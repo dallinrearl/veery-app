@@ -7,8 +7,10 @@ import {
   Text,
   ActivityIndicator,
   Alert,
+  AppState,
   Linking,
   Modal,
+  StyleSheet,
   TouchableOpacity,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -25,6 +27,8 @@ import { useAppStore } from './src/hooks/useAppStore';
 import { runGranolaSync, shouldRunBackgroundSync } from './src/utils/granolaSync';
 import { aiExtractFromVoice } from './src/utils/ai';
 import NavBar from './src/components/NavBar';
+import { LockIcon } from './src/components/Icons';
+import { clearPushNotificationToken } from './src/utils/notifications';
 import { Toast } from './src/components/Common';
 import LogTouchpointModal from './src/components/LogTouchpointModal';
 import ContactForm from './src/components/ContactForm';
@@ -32,6 +36,7 @@ import PaywallModal from './src/components/PaywallModal';
 import TrialBanner from './src/components/TrialBanner';
 import { createCheckoutSession, createPortalSession } from './src/lib/stripeApi';
 import { migrateInsecureStorage } from './src/lib/secureMigration';
+import * as secureGranola from './src/lib/secureGranola';
 import { supabase } from './src/lib/supabase';
 
 import ContactsScreen from './src/screens/ContactsScreen';
@@ -119,7 +124,10 @@ function buildMailingListCsv(list, contactsOnList) {
   };
 }
 
-function AppInner() {
+// How long the app can sit in the background before the PIN lock comes back.
+const RELOCK_GRACE_MS = 30 * 1000;
+
+function AppInner({ onPrivacyCover }) {
   const { theme, themeName } = useTheme();
   const store = useAppStore();
   const [tab, setTab] = useState('contacts');
@@ -152,6 +160,30 @@ function AppInner() {
     }
   }, [store.loaded, store.hasPin]);
 
+  // With a PIN set, re-lock when the app comes back after more than
+  // RELOCK_GRACE_MS in the background, and cover the UI as soon as it goes
+  // inactive so the iOS app-switcher snapshot doesn't show contact data.
+  // 'inactive' alone (system alerts, the Face ID sheet) only covers:
+  // locking there would unmount whatever screen asked for the alert.
+  useEffect(() => {
+    if (!store.hasPin) return;
+    let backgroundedAt = null;
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'background') {
+        backgroundedAt = Date.now();
+      } else if (s === 'active' && backgroundedAt != null) {
+        if (Date.now() - backgroundedAt >= RELOCK_GRACE_MS) setLocked(true);
+        backgroundedAt = null;
+      }
+      // Lock before uncovering, so contacts never flash on resume.
+      onPrivacyCover?.(s !== 'active');
+    });
+    return () => {
+      sub.remove();
+      onPrivacyCover?.(false);
+    };
+  }, [store.hasPin, onPrivacyCover]);
+
   useEffect(() => {
     const subscription = onAuthChange((u) => {
       setUser(u);
@@ -165,6 +197,9 @@ function AppInner() {
     if (autoSyncRanRef.current) return;
     if (!store.loaded) return;
     if (!user) return;
+    // Wait until the store has switched to this account, so the sync never
+    // merges into another account's contacts.
+    if (store.userId !== user.id) return;
     if (locked) return;
     if (!store.onboarded) return;
     if (!store.contacts) return;
@@ -172,7 +207,7 @@ function AppInner() {
     autoSyncRanRef.current = true;
     (async () => {
       try {
-        const apiKey = await AsyncStorage.getItem('crm-granola-key');
+        const apiKey = await secureGranola.getKey();
         if (!apiKey) return;
 
         const should = await shouldRunBackgroundSync(30);
@@ -197,6 +232,7 @@ function AppInner() {
     })();
   }, [
     store.loaded,
+    store.userId,
     user,
     locked,
     store.onboarded,
@@ -215,6 +251,10 @@ function AppInner() {
   async function handleSignOut() {
     try {
       if (typeof signOut === 'function') {
+        // Clear this device's push token from the profile while we still
+        // have a session, so the next account on the device doesn't get
+        // this user's daily digest.
+        await clearPushNotificationToken();
         const result = await signOut();
         if (result && result.ok === false) {
           Alert.alert('Sign out failed', result.message || 'Try again.');
@@ -765,6 +805,16 @@ function AppInner() {
   if (!user) {
     return <AuthScreen onAuthed={(u) => setUser(u)} />;
   }
+  // The store sets userId only after it has switched local state to this
+  // account. Until then React state can still hold the previous account's
+  // card, lists, and review queue, so render nothing of it.
+  if (store.userId !== user.id) {
+    return (
+      <View style={{ flex: 1, backgroundColor: theme.bg, justifyContent: 'center', alignItems: 'center' }}>
+        <ActivityIndicator color={theme.t1} />
+      </View>
+    );
+  }
   if (!store.onboarded) {
     return (
       <OnboardingScreen
@@ -790,12 +840,23 @@ function AppInner() {
         faceIdEnabled={store.faceIdEnabled}
         onUnlock={() => setLocked(false)}
         onLockout={async () => {
-          // Force re-auth: clearing the PIN breaks the lockout loop that
-          // would otherwise re-trigger immediately after re-sign-in (the
-          // attempt counter would still be at MAX). User can set a new PIN
-          // from Security once they're back in.
+          // Force re-auth. Sign out FIRST: if sign-out fails (offline), the
+          // session is still live, and clearing the PIN would drop this lock
+          // gate and open the app. Resolve false so LockScreen stays locked
+          // and offers a retry. Once signed out, clear the PIN to break the
+          // lockout loop that would otherwise re-trigger right after
+          // re-sign-in (the attempt counter is still at MAX). The user can
+          // set a new PIN from Security once they're back in.
+          await clearPushNotificationToken();
+          let result;
+          try {
+            result = await signOut();
+          } catch (_) {
+            return false;
+          }
+          if (!result?.ok) return false;
           try { await store.removePin(); } catch (_) {}
-          handleSignOut();
+          return true;
         }}
       />
     );
@@ -1162,6 +1223,7 @@ function AppInner() {
           onMailingListsPress={() => setView('mailing_lists')}
           mailingLists={store.mailingLists}
           onReplayWalkthrough={store.resetOnboarding}
+          onRemovePin={store.removePin}
           showToast={showToast}
           reviewQueue={store.reviewQueue}
           onAddToReviewQueue={store.addToReviewQueue}
@@ -1333,6 +1395,7 @@ function AiFillPromptModal({ visible, theme, attendeeName, onYes, onNo, onCancel
 export default function App() {
   const [fontsLoaded, setFontsLoaded] = useState(false);
   const [migrationDone, setMigrationDone] = useState(false);
+  const [privacyCover, setPrivacyCover] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -1458,10 +1521,27 @@ export default function App() {
       <SafeAreaProvider>
         <ThemeProvider>
           <StatusBarShim />
-          <AppInner />
+          <AppInner onPrivacyCover={setPrivacyCover} />
+          {privacyCover && <PrivacyCover />}
         </ThemeProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
+  );
+}
+
+// Opaque screen drawn over the app while it's inactive or backgrounded
+// (PIN users only), so the app-switcher snapshot shows this instead of data.
+function PrivacyCover() {
+  const { theme } = useTheme();
+  return (
+    <View
+      style={[
+        StyleSheet.absoluteFill,
+        { backgroundColor: theme.bg, alignItems: 'center', justifyContent: 'center' },
+      ]}
+    >
+      <LockIcon size={32} color={theme.t5} strokeWidth={1.5} />
+    </View>
   );
 }
 

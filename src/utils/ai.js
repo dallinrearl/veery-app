@@ -52,6 +52,23 @@ async function callClaudeWithTool({ system, prompt, tool, max_tokens = 800 }) {
   return data.tool_input;
 }
 
+// The claude Edge Function rejects prompt + system over 400k chars, so one
+// quota unit can't buy the model's whole context. Keep transcripts under
+// this, leaving room for the rest of the prompt.
+const MAX_TRANSCRIPT_CHARS = 300_000;
+
+// Keeps the start and end of a long transcript, which carry the
+// introductions and the wrap-up, and drops the middle.
+function trimTranscript(rawText, max = MAX_TRANSCRIPT_CHARS) {
+  if (!rawText) return '';
+  if (rawText.length <= max) return rawText;
+  const headLen = Math.floor(max * 0.7);
+  const tailLen = max - headLen;
+  const head = rawText.slice(0, headLen);
+  const tail = rawText.slice(rawText.length - tailLen);
+  return head + '\n\n[...transcript truncated...]\n\n' + tail;
+}
+
 // ---------- Date helpers ----------
 
 function todayISO() {
@@ -687,7 +704,7 @@ export async function aiAnswerQuestion(contact, history, newQuestion) {
     });
 
   const transcriptBlock = transcripts.length
-    ? `\n\nRAW TRANSCRIPTS (verbatim, may contain rich details not in the summary above):\n\n${transcripts.join('\n\n')}`
+    ? `\n\nRAW TRANSCRIPTS (verbatim, may contain rich details not in the summary above):\n\n${trimTranscript(transcripts.join('\n\n'))}`
     : '';
 
   const system =
@@ -830,7 +847,7 @@ NO PREAMBLE.
 ${HONESTY_RULES}`;
   const prompt =
     `Contact this log entry is for:\n\n${summary}\n\n` +
-    `Raw meeting content:\n\n${rawText}\n\n` +
+    `Raw meeting content:\n\n${trimTranscript(rawText)}\n\n` +
     `Extract a clean log entry focused on what ${contactName} said and ` +
     `revealed. Remember: first-person "I" in the transcript is ` +
     `${userName || 'the user'}, NOT ${contactName}. Do not move user ` +
@@ -957,14 +974,7 @@ RULES:
 // ---------- aiSummarizeMeetingForReview ----------
 
 function trimForMeetingSummary(rawText) {
-  if (!rawText) return '';
-  const max = 3000;
-  if (rawText.length <= max) return rawText;
-  const headLen = Math.floor(max * 0.7);
-  const tailLen = max - headLen;
-  const head = rawText.slice(0, headLen);
-  const tail = rawText.slice(rawText.length - tailLen);
-  return head + '\n\n[...transcript truncated...]\n\n' + tail;
+  return trimTranscript(rawText, 3000);
 }
 
 export async function aiSummarizeMeetingForReview(rawText, userInfo = {}) {
@@ -1188,7 +1198,7 @@ For voice memos, return touchpoint = { date, type, text } only if user ` +
 - type: call/email/text/meeting/linkedin/other
 - text: 1-2 sentence summary, not the full transcript.`;
 
-  const prompt = `Transcript:\n${transcript}`;
+  const prompt = `Transcript:\n${trimTranscript(transcript)}`;
 
   const dateObjectSchema = {
     type: 'object',
@@ -1627,7 +1637,7 @@ RULES:
     `return an empty array. Do not invent.
 - Never include the user.`;
 
-  const prompt = `Transcript:\n\n${rawText}`;
+  const prompt = `Transcript:\n\n${trimTranscript(rawText)}`;
 
   const tool = {
     name: 'extract_other_attendees',

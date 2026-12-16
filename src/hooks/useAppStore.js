@@ -82,6 +82,24 @@ const USER_BOUND_KEYS = [
   'crm-trial-toast-3d',
 ];
 
+// Removes everything this device holds for a deleted account: its live
+// local state (when it's the current user), its per-user backups, its PIN
+// and Granola key, and the last-user marker. Call after delete-account
+// succeeds and before the local sign-out.
+export async function purgeLocalUserData(userId) {
+  if (!userId) return;
+  const lastRec = await storage.get(LAST_USER_ID_KEY);
+  if (lastRec?.value === userId) {
+    await Promise.all(USER_BOUND_KEYS.map((k) => storage.delete(k)));
+    try { await securePin.clearPin(); } catch (_) {}
+    await secureGranola.clearKey();
+    await storage.delete(LAST_USER_ID_KEY);
+  }
+  await Promise.all(USER_BOUND_KEYS.map((k) => storage.delete(`backup:${userId}:${k}`)));
+  await securePin.deleteBackupForUser(userId);
+  await secureGranola.deleteBackupForUser(userId);
+}
+
 function newMailingList(name) {
   return {
     id: 'list_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
@@ -243,9 +261,22 @@ export function useAppStore() {
       if (newUserId) {
         const lastRec = await storage.get(LAST_USER_ID_KEY);
         const lastUserId = lastRec?.value || null;
-        if (lastUserId && lastUserId !== newUserId) {
+        // No marker (reinstall, Reset app, deleted account) is treated as a
+        // switch too: Keychain items outlive AsyncStorage, so a PIN or
+        // Granola key left live by whoever used the device before must not
+        // carry over to this account.
+        if (lastUserId !== newUserId) {
           const metaOnboarded = session.user.user_metadata?.onboarded === true;
-          await switchToUser(lastUserId, newUserId, metaOnboarded);
+          try {
+            await switchToUser(lastUserId, newUserId, metaOnboarded);
+          } catch (e) {
+            // Fail closed: a half-finished switch can leave the previous
+            // account's data live. Sign out rather than show it; userId
+            // stays unset, so App.js keeps the main UI hidden meanwhile.
+            console.error('Account switch failed, signing out:', e?.message);
+            try { await supabase.auth.signOut({ scope: 'local' }); } catch (_) {}
+            return;
+          }
         }
         await storage.set(LAST_USER_ID_KEY, newUserId);
       }
@@ -257,13 +288,23 @@ export function useAppStore() {
       }
     }
 
+    // Run applySession calls one at a time. The initial getSession and the
+    // listener's first event arrive together; two overlapping switches
+    // could back up one account's half-restored data as the other's.
+    let sessionQueue = Promise.resolve();
+    const queueSession = (session) => {
+      sessionQueue = sessionQueue
+        .then(() => applySession(session))
+        .catch((e) => console.error('applySession failed:', e?.message));
+    };
+
     (async () => {
       const { data: { session } } = await supabase.auth.getSession();
-      await applySession(session);
+      queueSession(session);
     })();
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      applySession(session);
+      queueSession(session);
     });
 
     return () => {
@@ -911,6 +952,7 @@ export function useAppStore() {
   }, []);
 
   return {
+    userId,
     contacts,
     activeContacts,
     archivedContacts,

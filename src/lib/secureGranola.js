@@ -33,6 +33,11 @@ export async function backupForUser(userId) {
   }
 }
 
+export async function deleteBackupForUser(userId) {
+  if (!userId) return;
+  try { await SecureStore.deleteItemAsync(`backup-${userId}-${SECURE_GRANOLA_KEY}`); } catch (_) {}
+}
+
 export async function restoreForUser(userId) {
   if (!userId) return;
   const v = await SecureStore.getItemAsync(`backup-${userId}-${SECURE_GRANOLA_KEY}`);

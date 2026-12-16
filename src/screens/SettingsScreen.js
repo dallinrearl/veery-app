@@ -43,6 +43,8 @@ import {
 import { testKey as granolaTestKey } from '../utils/granola';
 import { runGranolaSync, reprocessSelfOnlyItems } from '../utils/granolaSync';
 import * as secureGranola from '../lib/secureGranola';
+import * as securePin from '../lib/securePin';
+import { purgeLocalUserData } from '../hooks/useAppStore';
 import { createPortalSession } from '../lib/stripeApi';
 import { supabase } from '../lib/supabase';
 import { clearStaleSession } from '../lib/auth';
@@ -91,6 +93,7 @@ export default function SettingsScreen({
   onMailingListsPress,
   mailingLists,
   onReplayWalkthrough,
+  onRemovePin,
   showToast,
   reviewQueue,
   onAddToReviewQueue,
@@ -204,6 +207,11 @@ export default function SettingsScreen({
         try {
           await AsyncStorage.clear();
           await secureGranola.clearKey();
+          // The PIN is in the Keychain too; AsyncStorage.clear() misses it.
+          // Go through the store so in-memory hasPin drops as well, or the
+          // app could re-lock behind a PIN that no longer exists.
+          if (onRemovePin) await onRemovePin();
+          else await securePin.clearPin();
           onCommit([]);
           showToast && showToast('App reset. Reload to continue.', theme.warn);
         } catch (e) {
@@ -242,11 +250,17 @@ export default function SettingsScreen({
           'Tap "Delete forever" to wipe your account and all data. There is no recovery.',
           async () => {
             try {
+              // Read the id before deleting: the session can't resolve it after.
+              const { data: userData } = await supabase.auth.getUser();
+              const deletedUserId = userData?.user?.id;
               const { data, error } = await supabase.functions.invoke('delete-account', {
                 body: {},
               });
               if (error) throw new Error(error.message || 'Delete failed');
               if (data?.error) throw new Error(data.error);
+              // Wipe this account's local data, PIN, Granola key, and per-user
+              // backups so nothing of it stays on the device.
+              await purgeLocalUserData(deletedUserId);
               // Function already revoked refresh tokens server-side; clear the
               // local session so onAuthStateChange routes to AuthScreen.
               await clearStaleSession();

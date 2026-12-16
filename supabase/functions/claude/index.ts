@@ -17,6 +17,48 @@ const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 const DEFAULT_MODEL = 'claude-sonnet-4-6';
 const DEFAULT_MAX_TOKENS = 1024;
 
+// Each call costs one quota unit, so bound what one unit can spend.
+// ~400k chars is ~100k input tokens: well above the largest real prompt
+// (contact Q&A with up to 10 meeting transcripts, trimmed client-side in
+// src/utils/ai.js), well below the model's full context.
+const MAX_INPUT_CHARS = 400_000;
+const MAX_TOOLS = 5;
+
+type ClientTool = { name: string; description?: string; input_schema: Record<string, unknown> };
+
+// Accept only client-defined (custom) tools, rebuilt from known fields.
+// Anything else -- notably Anthropic server tools like web_search, which
+// are billed per use -- is rejected. Returns null when the list is invalid.
+function sanitizeTools(raw: unknown): ClientTool[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_TOOLS) return null;
+  const tools: ClientTool[] = [];
+  for (const t of raw) {
+    if (!t || typeof t !== 'object') return null;
+    const { type, name, description, input_schema } = t as Record<string, unknown>;
+    if (type !== undefined && type !== 'custom') return null;
+    if (typeof name !== 'string' || !name) return null;
+    if (description !== undefined && typeof description !== 'string') return null;
+    if (!input_schema || typeof input_schema !== 'object' || Array.isArray(input_schema)) return null;
+    tools.push({
+      name,
+      ...(description ? { description } : {}),
+      input_schema: input_schema as Record<string, unknown>,
+    });
+  }
+  return tools;
+}
+
+// Only 'auto', 'any', or forcing one of the declared tools by name.
+function sanitizeToolChoice(raw: unknown, tools: ClientTool[]): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const { type, name } = raw as Record<string, unknown>;
+  if (type === 'auto' || type === 'any') return { type };
+  if (type === 'tool' && typeof name === 'string' && tools.some((t) => t.name === name)) {
+    return { type, name };
+  }
+  return undefined;
+}
+
 // CORS so the app can call this from a browser (Expo web) or device.
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -53,10 +95,27 @@ Deno.serve(async (req) => {
     return json({ error: 'Invalid JSON body' }, 400);
   }
 
-  const prompt = (body.prompt || '').trim();
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
   if (!prompt) {
     return json({ error: 'Missing prompt' }, 400);
   }
+
+  // Validate everything before consume_ai_call so a bad request doesn't
+  // burn the caller's quota.
+  const system = typeof body.system === 'string' ? body.system.trim() || undefined : undefined;
+  if (prompt.length + (system?.length || 0) > MAX_INPUT_CHARS) {
+    return json({ error: 'Prompt too long' }, 413);
+  }
+
+  let tools: ClientTool[] | undefined;
+  if (body.tools !== undefined && !(Array.isArray(body.tools) && body.tools.length === 0)) {
+    const sanitized = sanitizeTools(body.tools);
+    if (!sanitized) {
+      return json({ error: 'Unsupported tools: only custom tools are allowed' }, 400);
+    }
+    tools = sanitized;
+  }
+  const toolChoice = tools ? sanitizeToolChoice(body.tool_choice, tools) : undefined;
 
   // ---- Authn + per-user quota enforcement ----
   // `verify_jwt = true` (config.toml) means the platform already rejected any
@@ -110,14 +169,10 @@ Deno.serve(async (req) => {
     );
   }
 
-  const system = body.system?.trim() || undefined;
   const maxTokens =
     typeof body.max_tokens === 'number' && body.max_tokens > 0
       ? Math.min(body.max_tokens, 4096)
       : DEFAULT_MAX_TOKENS;
-
-  const tools = Array.isArray(body.tools) && body.tools.length > 0 ? body.tools : undefined;
-  const toolChoice = tools && body.tool_choice ? body.tool_choice : undefined;
 
   // Call the Anthropic Messages API.
   let upstream: Response;

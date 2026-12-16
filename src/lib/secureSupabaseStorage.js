@@ -39,8 +39,14 @@ function decrypt(ciphertextHex, keyHex) {
   return aesjs.utils.utf8.fromBytes(plaintext);
 }
 
+// Session values whose encrypted write failed. Held in memory only, so the
+// user stays signed in for this run without the token touching disk in
+// plaintext; the next successful write replaces it.
+const memoryFallback = new Map();
+
 export const secureSupabaseStorage = {
   async getItem(key) {
+    if (memoryFallback.has(key)) return memoryFallback.get(key);
     try {
       const stored = await AsyncStorage.getItem(key);
       if (stored != null) {
@@ -75,19 +81,26 @@ export const secureSupabaseStorage = {
       const { keyHex, ciphertextHex } = await encrypt(value);
       await SecureStore.setItemAsync(encKeyFor(key), keyHex, TOKEN_KEYCHAIN_OPTS);
       await AsyncStorage.setItem(key, ciphertextHex);
+      memoryFallback.delete(key);
       // Clear out anywhere the token might have lived in plaintext before
       // this write, so we don't keep stale copies on disk.
       try { await SecureStore.deleteItemAsync(key); } catch (_) {}
     } catch (e) {
+      // Never fall back to plaintext on disk: AsyncStorage lands in device
+      // backups. Keep the session in memory, and drop the stale on-disk
+      // copy so a later launch doesn't resurrect a rotated-out token.
       console.warn(
-        '[secureSupabaseStorage] encrypted write failed, falling back to plaintext AsyncStorage:',
+        '[secureSupabaseStorage] encrypted write failed, keeping session in memory only:',
         e?.message,
       );
-      await AsyncStorage.setItem(key, value);
+      memoryFallback.set(key, value);
+      try { await AsyncStorage.removeItem(key); } catch (_) {}
+      try { await SecureStore.deleteItemAsync(encKeyFor(key)); } catch (_) {}
     }
   },
 
   async removeItem(key) {
+    memoryFallback.delete(key);
     try { await AsyncStorage.removeItem(key); } catch (_) {}
     try { await SecureStore.deleteItemAsync(encKeyFor(key)); } catch (_) {}
     try { await SecureStore.deleteItemAsync(key); } catch (_) {}
