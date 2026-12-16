@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { storage } from '../utils/storage';
 import { supabase } from '../lib/supabase';
 import * as securePin from '../lib/securePin';
+import * as secureGranola from '../lib/secureGranola';
 import {
   fetchContacts,
   syncContacts,
@@ -74,7 +75,6 @@ const USER_BOUND_KEYS = [
   'crm-mailing-lists-seeded',
   'crm-review-queue',
   'crm-queue-migration-self-attendee-done-v1',
-  'crm-granola-key',
   'crm-granola-last-sync',
   'crm-granola-processed-ids',
   'crm-ai-outreach-cache',
@@ -218,10 +218,12 @@ export function useAppStore() {
           else await storage.delete(bk);
         }
         await securePin.backupForUser(prevUserId);
+        await secureGranola.backupForUser(prevUserId);
       }
 
       await Promise.all(USER_BOUND_KEYS.map((k) => storage.delete(k)));
       try { await securePin.clearPin(); } catch (_) {}
+      await secureGranola.clearKey();
 
       for (const k of USER_BOUND_KEYS) {
         const bk = `backup:${newUserId}:${k}`;
@@ -229,6 +231,7 @@ export function useAppStore() {
         if (r?.value != null) await storage.set(k, r.value);
       }
       try { await securePin.restoreForUser(newUserId); } catch (_) {}
+      try { await secureGranola.restoreForUser(newUserId); } catch (_) {}
 
       await reloadStateFromLive(metaOnboarded);
     }

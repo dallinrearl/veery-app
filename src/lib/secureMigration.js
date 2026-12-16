@@ -4,6 +4,9 @@ import * as Crypto from 'expo-crypto';
 
 const MIGRATION_V1_FLAG_KEY = 'crm-secure-migration-v1-done';
 const MIGRATION_V2_FLAG_KEY = 'crm-secure-migration-v2-done';
+const MIGRATION_V3_FLAG_KEY = 'crm-secure-migration-v3-done';
+
+const LEGACY_GRANOLA_KEY = 'crm-granola-key';
 
 // Exported so the not-yet-written secure PIN module reads from the same keys.
 export const SECURE_PIN_HASH_KEY = 'crm-pin-hash-v1';
@@ -21,11 +24,20 @@ export const PIN_KEYCHAIN_OPTS = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED,
 };
 
+// Granola personal API key. Only used by foreground sync from Settings,
+// so WHEN_UNLOCKED is fine here too.
+export const SECURE_GRANOLA_KEY = 'crm-granola-key-v1';
+export const GRANOLA_KEYCHAIN_OPTS = {
+  keychainAccessible: SecureStore.WHEN_UNLOCKED,
+};
+
 export async function migrateInsecureStorage() {
   const v1 = await runV1();
   const v2 = await runV2();
-  const hasError = v1.status === 'error' || v2.status === 'error';
-  return { status: hasError ? 'error' : 'ok', v1, v2 };
+  const v3 = await runV3();
+  const hasError =
+    v1.status === 'error' || v2.status === 'error' || v3.status === 'error';
+  return { status: hasError ? 'error' : 'ok', v1, v2, v3 };
 }
 
 async function runV1() {
@@ -86,6 +98,46 @@ async function runV2() {
         passwordPlaintextScrubbed: passwordPlaintext != null,
       },
     };
+  } catch (error) {
+    return { status: 'error', error };
+  }
+}
+
+// v3: move the Granola API key out of plaintext AsyncStorage, including
+// the per-user `backup:<userId>:crm-granola-key` copies that useAppStore's
+// user switch used to write.
+async function runV3() {
+  try {
+    const done = await AsyncStorage.getItem(MIGRATION_V3_FLAG_KEY);
+    if (done === 'true') return { status: 'already-done' };
+
+    let moved = 0;
+    const live = await AsyncStorage.getItem(LEGACY_GRANOLA_KEY);
+    if (live != null) {
+      await SecureStore.setItemAsync(SECURE_GRANOLA_KEY, live, GRANOLA_KEYCHAIN_OPTS);
+      await AsyncStorage.removeItem(LEGACY_GRANOLA_KEY);
+      moved++;
+    }
+
+    const allKeys = await AsyncStorage.getAllKeys();
+    const suffix = `:${LEGACY_GRANOLA_KEY}`;
+    for (const k of allKeys) {
+      if (!k.startsWith('backup:') || !k.endsWith(suffix)) continue;
+      const userId = k.slice('backup:'.length, -suffix.length);
+      const v = await AsyncStorage.getItem(k);
+      if (v != null) {
+        await SecureStore.setItemAsync(
+          `backup-${userId}-${SECURE_GRANOLA_KEY}`,
+          v,
+          GRANOLA_KEYCHAIN_OPTS,
+        );
+      }
+      await AsyncStorage.removeItem(k);
+      moved++;
+    }
+
+    await AsyncStorage.setItem(MIGRATION_V3_FLAG_KEY, 'true');
+    return { status: 'migrated', details: { granolaKeysMoved: moved } };
   } catch (error) {
     return { status: 'error', error };
   }

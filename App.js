@@ -1355,7 +1355,7 @@ export default function App() {
   }, []);
 
   // Migrate insecure AsyncStorage state (Supabase session, PIN, password
-  // mirror) to SecureStore on cold start. Failure is non-fatal: the secure
+  // mirror, Granola API key) to SecureStore on cold start. Failure is non-fatal: the secure
   // storage adapter falls back to AsyncStorage so the user stays signed in,
   // and the migration retries on next launch (flag isn't set on error).
   useEffect(() => {
@@ -1366,6 +1366,7 @@ export default function App() {
           '[secureMigration] errors; will retry next launch:',
           result.v1?.error?.message,
           result.v2?.error?.message,
+          result.v3?.error?.message,
         );
       }
       setMigrationDone(true);
