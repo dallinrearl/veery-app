@@ -3,6 +3,7 @@ import { storage } from '../utils/storage';
 import { supabase } from '../lib/supabase';
 import * as securePin from '../lib/securePin';
 import * as secureGranola from '../lib/secureGranola';
+import * as secureFaceId from '../lib/secureFaceId';
 import {
   fetchContacts,
   syncContacts,
@@ -838,6 +839,7 @@ export function useAppStore() {
   };
   const saveFaceIdEnabled = async (enabled) => {
     setFaceIdEnabled(!!enabled);
+    if (!enabled) await secureFaceId.disable();
     try {
       if (enabled) await storage.set('crm-face-id-enabled', '1');
       else await storage.delete('crm-face-id-enabled');

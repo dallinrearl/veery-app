@@ -967,6 +967,14 @@ function ReceiveCard({ onComplete, onBack }) {
     })();
   }, []);
 
+  // Caps for untrusted vCard input (QR codes, shared files), so a hostile
+  // card can't stuff huge fields into the contact and later AI prompts.
+  const VCARD_MAX_FIELD = 200;
+  const VCARD_MAX_NOTE = 5000;
+  const VCARD_MAX_ENTRIES = 10;
+  const VCARD_MAX_BYTES = 256 * 1024;
+  const clip = (s, max = VCARD_MAX_FIELD) => s.trim().slice(0, max);
+
   function parseVcard(text) {
     const c = { ...EMPTY_CONTACT };
     const phones = [];
@@ -1014,27 +1022,27 @@ function ReceiveCard({ onComplete, onBack }) {
       });
 
       if (key === 'FN') {
-        formattedName = value.trim();
+        formattedName = clip(value);
       } else if (key === 'N') {
         const parts = value.split(';');
         structuredName = {
-          lastName: (parts[0] || '').trim(),
-          firstName: (parts[1] || '').trim(),
+          lastName: clip(parts[0] || ''),
+          firstName: clip(parts[1] || ''),
         };
       } else if (key === 'ORG') {
-        c.company = value.trim();
+        c.company = clip(value);
       } else if (key === 'TITLE') {
-        c.role = value.trim();
+        c.role = clip(value);
       } else if (key === 'TEL') {
-        if (value.trim()) {
-          phones.push({ label: mapPhoneType(types), value: value.trim() });
+        if (value.trim() && phones.length < VCARD_MAX_ENTRIES) {
+          phones.push({ label: mapPhoneType(types), value: clip(value, 50) });
         }
       } else if (key === 'EMAIL') {
-        if (value.trim()) {
-          emails.push({ label: mapEmailType(types), value: value.trim() });
+        if (value.trim() && emails.length < VCARD_MAX_ENTRIES) {
+          emails.push({ label: mapEmailType(types), value: clip(value, 254) });
         }
       } else if (key === 'NOTE') {
-        c.notes = value.trim();
+        c.notes = clip(value, VCARD_MAX_NOTE);
       }
     });
 
@@ -1070,7 +1078,15 @@ function ReceiveCard({ onComplete, onBack }) {
       const result = await DocumentPicker.getDocumentAsync({ type: '*/*' });
       if (result.canceled || !result.assets?.[0]) return;
       const file = result.assets[0];
+      if (file.size != null && file.size > VCARD_MAX_BYTES) {
+        Alert.alert('File too large', 'vCard files must be under 256 KB.');
+        return;
+      }
       const content = await FileSystem.readAsStringAsync(file.uri);
+      if (content.length > VCARD_MAX_BYTES) {
+        Alert.alert('File too large', 'vCard files must be under 256 KB.');
+        return;
+      }
       if (content.includes('BEGIN:VCARD')) {
         onComplete(parseVcard(content));
       } else {

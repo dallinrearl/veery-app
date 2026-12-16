@@ -6,11 +6,13 @@ import { useTheme } from '../styles/theme';
 import { Section, Field, StyledInput, PrimaryButton, BackButton } from '../components/Common';
 import { Toggle } from '../components/Common';
 import { LockIcon, UserIcon } from '../components/Icons';
+import * as secureFaceId from '../lib/secureFaceId';
 
 export default function SecurityScreen({
   hasPin,
   onSetPin,
   onRemovePin,
+  onVerifyPin,
   faceIdEnabled,
   onSaveFaceIdEnabled,
   displayName,
@@ -24,7 +26,11 @@ export default function SecurityScreen({
   const insets = useSafeAreaInsets();
   const [name, setName] = useState(displayName || '');
   const [user, setUser] = useState(username || '');
+  // null, or 'set' | 'change' | 'remove' | 'faceid-on' | 'faceid-off'. Every mode except
+  // 'set' (no PIN yet) asks for the current PIN, so someone holding the
+  // unlocked app can't drop or replace the lock.
   const [pinMode, setPinMode] = useState(null);
+  const [currentPin, setCurrentPin] = useState('');
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [biometricAvailable, setBiometricAvailable] = useState(false);
@@ -60,11 +66,13 @@ export default function SecurityScreen({
       Alert.alert('Set a PIN first', 'Biometric unlock needs a PIN as the fallback.');
       return;
     }
-    if (!nextValue) {
-      await onSaveFaceIdEnabled(false);
-      showToast && showToast(`${biometricLabel} off`);
-      return;
-    }
+    startPinChange(nextValue ? 'faceid-on' : 'faceid-off');
+  }
+
+  // Runs after the current PIN checks out: requiring the PIN stops someone
+  // holding the unlocked app from adding their own face in iOS Settings and
+  // then turning Face ID on here to get back in later.
+  async function enableFaceId() {
     // Re-check support at the moment of the tap (in case the user changed
     // their device biometrics since the screen mounted, or our initial
     // detection raced).
@@ -89,31 +97,25 @@ export default function SecurityScreen({
       Alert.alert('Could not check biometrics', e.message || 'Try again.');
       return;
     }
-    // Verify the user is actually the device owner before enabling, so a
-    // bystander with the unlocked phone can't silently enroll themselves.
+    // Store the unlock gate (bound to the biometrics enrolled right now) and
+    // read it back with a prompt, so the device owner confirms.
     try {
-      const result = await LocalAuthentication.authenticateAsync({
-        promptMessage: `Enable ${biometricLabel} for Veery`,
-        disableDeviceFallback: true,
-      });
-      if (!result.success) {
-        // The most common failure here in dev is Expo Go: it ignores the
-        // NSFaceIDUsageDescription in our app.json (uses its own bundle id),
-        // so authenticateAsync returns error: 'missing_usage_description'.
-        // In a production / dev-client build this branch only fires on
-        // genuine user cancel or auth failure and we stay silent.
-        if (result.error === 'missing_usage_description') {
-          Alert.alert(
-            `${biometricLabel} needs a dev build`,
-            'Expo Go cannot prompt for Face ID. This works in EAS dev clients and in App Store builds.',
-          );
-        }
-        return;
-      }
+      const result = await secureFaceId.enable(`Enable ${biometricLabel} for Veery`);
+      if (result !== 'ok') return; // cancelled or failed: stay silent
       await onSaveFaceIdEnabled(true);
       showToast && showToast(`${biometricLabel} on`);
-    } catch (_) {
-      Alert.alert('Could not enable', `Something went wrong verifying ${biometricLabel}.`);
+    } catch (e) {
+      // Expo Go uses its own bundle and lacks our NSFaceIDUsageDescription,
+      // so the Keychain write throws there. Dev clients and App Store builds
+      // include it.
+      if (/NSFaceIDUsageDescription/i.test(e?.message || '')) {
+        Alert.alert(
+          `${biometricLabel} needs a dev build`,
+          'Expo Go cannot prompt for Face ID. This works in EAS dev clients and in App Store builds.',
+        );
+      } else {
+        Alert.alert('Could not enable', `Something went wrong setting up ${biometricLabel}.`);
+      }
     }
   }
 
@@ -125,42 +127,79 @@ export default function SecurityScreen({
 
   function startPinChange(mode) {
     setPinMode(mode);
+    setCurrentPin('');
     setNewPin('');
     setConfirmPin('');
   }
 
-  async function commitPin() {
-    if (newPin.length !== 4 || !/^\d{4}$/.test(newPin)) {
-      Alert.alert('PIN must be 4 digits');
-      return;
-    }
-    if (newPin !== confirmPin) {
-      Alert.alert('PINs don\'t match');
-      return;
-    }
-    try {
-      await onSetPin(newPin);
-      showToast('PIN saved');
-      setPinMode(null);
-      setNewPin('');
-      setConfirmPin('');
-    } catch (e) {
-      Alert.alert('Could not save PIN', e?.message || 'Try again.');
-    }
+  function closePinPanel() {
+    startPinChange(null);
   }
 
-  function confirmRemove() {
-    Alert.alert('Remove PIN', 'Disable PIN protection?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Remove',
-        style: 'destructive',
-        onPress: () => {
-          onRemovePin();
-          showToast('PIN removed');
-        },
-      },
-    ]);
+  // Checks the current PIN against the stored hash. Wrong guesses count
+  // toward the same attempt limit as the lock screen.
+  async function checkCurrentPin() {
+    if (!/^\d{4}$/.test(currentPin)) {
+      Alert.alert('Enter your current PIN');
+      return false;
+    }
+    let result;
+    try {
+      result = await onVerifyPin(currentPin);
+    } catch (_) {
+      result = { ok: false, lockedOut: false, attemptsRemaining: null };
+    }
+    setCurrentPin('');
+    if (result.ok) return true;
+    if (result.lockedOut) {
+      Alert.alert(
+        'Too many wrong PINs',
+        'Close and reopen Veery to sign in again.',
+      );
+    } else {
+      Alert.alert(
+        'Wrong PIN',
+        typeof result.attemptsRemaining === 'number'
+          ? `${result.attemptsRemaining} attempt${result.attemptsRemaining === 1 ? '' : 's'} left.`
+          : 'Try again.',
+      );
+    }
+    return false;
+  }
+
+  async function commitPin() {
+    const needsCurrent = hasPin && pinMode !== 'set';
+    const needsNew = pinMode === 'set' || pinMode === 'change';
+    if (needsNew) {
+      if (newPin.length !== 4 || !/^\d{4}$/.test(newPin)) {
+        Alert.alert('PIN must be 4 digits');
+        return;
+      }
+      if (newPin !== confirmPin) {
+        Alert.alert('PINs don\'t match');
+        return;
+      }
+    }
+    if (needsCurrent && !(await checkCurrentPin())) return;
+    try {
+      if (pinMode === 'remove') {
+        await onRemovePin();
+        showToast('PIN removed');
+      } else if (pinMode === 'faceid-off') {
+        await onSaveFaceIdEnabled(false);
+        showToast(`${biometricLabel} off`);
+      } else if (pinMode === 'faceid-on') {
+        closePinPanel();
+        await enableFaceId();
+        return;
+      } else {
+        await onSetPin(newPin);
+        showToast('PIN saved');
+      }
+      closePinPanel();
+    } catch (e) {
+      Alert.alert('Could not save', e?.message || 'Try again.');
+    }
   }
 
   return (
@@ -224,7 +263,7 @@ export default function SecurityScreen({
                   PIN protection enabled
                 </Text>
                 <Text style={{ color: theme.t4, fontSize: 11 }}>
-                  Your data is locked when you open the app.
+                  Veery locks when you open it, and after 30 seconds away.
                 </Text>
               </View>
             </View>
@@ -247,29 +286,45 @@ export default function SecurityScreen({
 
           {pinMode ? (
             <View style={{ gap: 10 }}>
-              <Field label={pinMode === 'set' ? 'Set 4-digit PIN' : 'New 4-digit PIN'}>
-                <StyledInput
-                  value={newPin}
-                  onChangeText={(v) => setNewPin(v.replace(/[^0-9]/g, '').slice(0, 4))}
-                  placeholder="••••"
-                  keyboardType="number-pad"
-                  secureTextEntry
-                  maxLength={4}
-                />
-              </Field>
-              <Field label="Confirm PIN">
-                <StyledInput
-                  value={confirmPin}
-                  onChangeText={(v) => setConfirmPin(v.replace(/[^0-9]/g, '').slice(0, 4))}
-                  placeholder="••••"
-                  keyboardType="number-pad"
-                  secureTextEntry
-                  maxLength={4}
-                />
-              </Field>
+              {hasPin && pinMode !== 'set' && (
+                <Field label="Current PIN">
+                  <StyledInput
+                    value={currentPin}
+                    onChangeText={(v) => setCurrentPin(v.replace(/[^0-9]/g, '').slice(0, 4))}
+                    placeholder="••••"
+                    keyboardType="number-pad"
+                    secureTextEntry
+                    maxLength={4}
+                  />
+                </Field>
+              )}
+              {(pinMode === 'set' || pinMode === 'change') && (
+                <>
+                  <Field label={pinMode === 'set' ? 'Set 4-digit PIN' : 'New 4-digit PIN'}>
+                    <StyledInput
+                      value={newPin}
+                      onChangeText={(v) => setNewPin(v.replace(/[^0-9]/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      keyboardType="number-pad"
+                      secureTextEntry
+                      maxLength={4}
+                    />
+                  </Field>
+                  <Field label="Confirm PIN">
+                    <StyledInput
+                      value={confirmPin}
+                      onChangeText={(v) => setConfirmPin(v.replace(/[^0-9]/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      keyboardType="number-pad"
+                      secureTextEntry
+                      maxLength={4}
+                    />
+                  </Field>
+                </>
+              )}
               <View style={{ flexDirection: 'row', gap: 8 }}>
                 <TouchableOpacity
-                  onPress={() => setPinMode(null)}
+                  onPress={closePinPanel}
                   style={{
                     flex: 1,
                     paddingVertical: 14,
@@ -282,7 +337,18 @@ export default function SecurityScreen({
                   <Text style={{ color: theme.t4, fontSize: 14, fontWeight: '600' }}>Cancel</Text>
                 </TouchableOpacity>
                 <View style={{ flex: 1 }}>
-                  <PrimaryButton onPress={commitPin} label="Save PIN" />
+                  <PrimaryButton
+                    onPress={commitPin}
+                    label={
+                      pinMode === 'remove'
+                        ? 'Remove PIN'
+                        : pinMode === 'faceid-off'
+                          ? `Turn off ${biometricLabel}`
+                          : pinMode === 'faceid-on'
+                            ? `Turn on ${biometricLabel}`
+                            : 'Save PIN'
+                    }
+                  />
                 </View>
               </View>
             </View>
@@ -294,7 +360,7 @@ export default function SecurityScreen({
               />
               {hasPin && (
                 <TouchableOpacity
-                  onPress={confirmRemove}
+                  onPress={() => startPinChange('remove')}
                   style={{
                     paddingVertical: 12,
                     borderRadius: 14,

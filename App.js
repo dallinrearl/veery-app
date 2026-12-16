@@ -72,7 +72,13 @@ import {
 
 function csvEscape(s) {
   if (s == null) return '';
-  const str = String(s);
+  let str = String(s);
+  // Contact fields can come from scanned vCards. A leading = + - @ tab or
+  // CR makes Excel/Sheets evaluate the cell as a formula (HYPERLINK,
+  // WEBSERVICE, ...); a leading apostrophe keeps it plain text.
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = "'" + str;
+  }
   if (/[",\r\n]/.test(str)) {
     return '"' + str.replace(/"/g, '""') + '"';
   }
@@ -165,6 +171,11 @@ function AppInner({ onPrivacyCover }) {
   // inactive so the iOS app-switcher snapshot doesn't show contact data.
   // 'inactive' alone (system alerts, the Face ID sheet) only covers:
   // locking there would unmount whatever screen asked for the alert.
+  // While locked, the lock screen already hides everything, so skip the
+  // cover; otherwise it lingers after a Face ID unlock until iOS reports
+  // the app active again.
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
   useEffect(() => {
     if (!store.hasPin) return;
     let backgroundedAt = null;
@@ -176,7 +187,7 @@ function AppInner({ onPrivacyCover }) {
         backgroundedAt = null;
       }
       // Lock before uncovering, so contacts never flash on resume.
-      onPrivacyCover?.(s !== 'active');
+      onPrivacyCover?.(s !== 'active' && !lockedRef.current);
     });
     return () => {
       sub.remove();
@@ -815,20 +826,9 @@ function AppInner({ onPrivacyCover }) {
       </View>
     );
   }
-  if (!store.onboarded) {
-    return (
-      <OnboardingScreen
-        myCard={store.myCard}
-        onSaveMyCard={store.saveMyCard}
-        onFinish={store.finishOnboarding}
-        allTags={store.visibleTags}
-        onAddTag={store.addCustomTag}
-        allInterests={store.visibleInterests}
-        onAddInterest={store.addCustomInterest}
-        contacts={store.contacts}
-      />
-    );
-  }
+  // The lock gate comes before onboarding: "Replay walkthrough" persists
+  // onboarded=false, and onboarding shows and edits the user's card and
+  // contacts, so it must not be reachable without the PIN.
   // Gate on hasPin too: if a previous lockout cleared the PIN but the
   // `locked` state is still true from before, hasPin will be false and we
   // skip the lock screen entirely so the user isn't stranded post-re-auth.
@@ -838,6 +838,7 @@ function AppInner({ onPrivacyCover }) {
         hasPin={store.hasPin}
         onVerifyPin={store.verifyPin}
         faceIdEnabled={store.faceIdEnabled}
+        onFaceIdInvalidated={() => store.saveFaceIdEnabled(false)}
         onUnlock={() => setLocked(false)}
         onLockout={async () => {
           // Force re-auth. Sign out FIRST: if sign-out fails (offline), the
@@ -858,6 +859,20 @@ function AppInner({ onPrivacyCover }) {
           try { await store.removePin(); } catch (_) {}
           return true;
         }}
+      />
+    );
+  }
+  if (!store.onboarded) {
+    return (
+      <OnboardingScreen
+        myCard={store.myCard}
+        onSaveMyCard={store.saveMyCard}
+        onFinish={store.finishOnboarding}
+        allTags={store.visibleTags}
+        onAddTag={store.addCustomTag}
+        allInterests={store.visibleInterests}
+        onAddInterest={store.addCustomInterest}
+        contacts={store.contacts}
       />
     );
   }
@@ -990,6 +1005,7 @@ function AppInner({ onPrivacyCover }) {
           hasPin={store.hasPin}
           onSetPin={store.setPin}
           onRemovePin={store.removePin}
+          onVerifyPin={store.verifyPin}
           faceIdEnabled={store.faceIdEnabled}
           onSaveFaceIdEnabled={store.saveFaceIdEnabled}
           displayName={store.displayName}
