@@ -36,6 +36,7 @@ import PaywallModal from './src/components/PaywallModal';
 import TrialBanner from './src/components/TrialBanner';
 import { createCheckoutSession, createPortalSession } from './src/lib/stripeApi';
 import { migrateInsecureStorage } from './src/lib/secureMigration';
+import * as secureGranola from './src/lib/secureGranola';
 import { supabase } from './src/lib/supabase';
 
 import ContactsScreen from './src/screens/ContactsScreen';
@@ -196,6 +197,9 @@ function AppInner({ onPrivacyCover }) {
     if (autoSyncRanRef.current) return;
     if (!store.loaded) return;
     if (!user) return;
+    // Wait until the store has switched to this account, so the sync never
+    // merges into another account's contacts.
+    if (store.userId !== user.id) return;
     if (locked) return;
     if (!store.onboarded) return;
     if (!store.contacts) return;
@@ -203,7 +207,7 @@ function AppInner({ onPrivacyCover }) {
     autoSyncRanRef.current = true;
     (async () => {
       try {
-        const apiKey = await AsyncStorage.getItem('crm-granola-key');
+        const apiKey = await secureGranola.getKey();
         if (!apiKey) return;
 
         const should = await shouldRunBackgroundSync(30);
@@ -228,6 +232,7 @@ function AppInner({ onPrivacyCover }) {
     })();
   }, [
     store.loaded,
+    store.userId,
     user,
     locked,
     store.onboarded,
@@ -800,6 +805,16 @@ function AppInner({ onPrivacyCover }) {
   if (!user) {
     return <AuthScreen onAuthed={(u) => setUser(u)} />;
   }
+  // The store sets userId only after it has switched local state to this
+  // account. Until then React state can still hold the previous account's
+  // card, lists, and review queue, so render nothing of it.
+  if (store.userId !== user.id) {
+    return (
+      <View style={{ flex: 1, backgroundColor: theme.bg, justifyContent: 'center', alignItems: 'center' }}>
+        <ActivityIndicator color={theme.t1} />
+      </View>
+    );
+  }
   if (!store.onboarded) {
     return (
       <OnboardingScreen
@@ -1208,6 +1223,7 @@ function AppInner({ onPrivacyCover }) {
           onMailingListsPress={() => setView('mailing_lists')}
           mailingLists={store.mailingLists}
           onReplayWalkthrough={store.resetOnboarding}
+          onRemovePin={store.removePin}
           showToast={showToast}
           reviewQueue={store.reviewQueue}
           onAddToReviewQueue={store.addToReviewQueue}

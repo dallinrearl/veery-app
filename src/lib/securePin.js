@@ -111,6 +111,14 @@ export async function restoreForUser(userId) {
   }
 }
 
+// Delete a user's snapshotted PIN state (account deleted on this device).
+export async function deleteBackupForUser(userId) {
+  if (!userId) return;
+  for (const k of [SECURE_PIN_HASH_KEY, SECURE_PIN_SALT_KEY, ATTEMPTS_KEY]) {
+    try { await SecureStore.deleteItemAsync(`backup-${userId}-${k}`); } catch (_) {}
+  }
+}
+
 export async function getAttemptsRemaining() {
   const attempts = await readAttempts();
   return Math.max(0, MAX_PIN_ATTEMPTS - attempts);
