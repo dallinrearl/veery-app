@@ -16,8 +16,13 @@
 // locally. This avoids 3am pings for people in other timezones.
 //
 // Deploy:  supabase functions deploy send-notifications --no-verify-jwt
-// Secrets needed (already present in Supabase by default):
-//   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
+// Secrets needed:
+//   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (present by default)
+//   CRON_SECRET  - shared with the pg_cron job, which sends it in the
+//                  x-cron-secret header (value kept in Vault as
+//                  send_notifications_cron_secret). JWT verification is
+//                  off, so this header is the only thing stopping anyone
+//                  with the URL from triggering a send.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -163,9 +168,27 @@ async function sendExpoPushBatch(messages: ExpoMessage[]): Promise<void> {
   }
 }
 
+// Constant-time compare so the secret can't be recovered byte-by-byte
+// from response timing.
+function secretsMatch(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 // ---- main handler ----
 
-Deno.serve(async (_req) => {
+Deno.serve(async (req) => {
+  // Fail closed if the secret isn't configured.
+  const cronSecret = Deno.env.get('CRON_SECRET');
+  const provided = req.headers.get('x-cron-secret') ?? '';
+  if (!cronSecret || !secretsMatch(provided, cronSecret)) {
+    return new Response('unauthorized', { status: 401 });
+  }
+
   const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
   const supabase = createClient(supabaseUrl, serviceKey);

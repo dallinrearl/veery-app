@@ -42,6 +42,7 @@ import {
 } from '../constants/tagLibrary';
 import { testKey as granolaTestKey } from '../utils/granola';
 import { runGranolaSync, reprocessSelfOnlyItems } from '../utils/granolaSync';
+import * as secureGranola from '../lib/secureGranola';
 import { createPortalSession } from '../lib/stripeApi';
 import { supabase } from '../lib/supabase';
 import { clearStaleSession } from '../lib/auth';
@@ -50,7 +51,6 @@ import { SUMMARY_LENGTH_OPTIONS, DEFAULT_SUMMARY_LENGTH } from '../utils/ai';
 import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 
-const GRANOLA_KEY_STORAGE = 'crm-granola-key';
 const GRANOLA_LAST_SYNC_STORAGE = 'crm-granola-last-sync';
 const GRANOLA_PROCESSED_IDS_STORAGE = 'crm-granola-processed-ids';
 
@@ -203,6 +203,7 @@ export default function SettingsScreen({
       async () => {
         try {
           await AsyncStorage.clear();
+          await secureGranola.clearKey();
           onCommit([]);
           showToast && showToast('App reset. Reload to continue.', theme.warn);
         } catch (e) {
@@ -1230,7 +1231,7 @@ function GranolaIntegration({
   useEffect(() => {
     (async () => {
       try {
-        const k = await AsyncStorage.getItem(GRANOLA_KEY_STORAGE);
+        const k = await secureGranola.getKey();
         const ls = await AsyncStorage.getItem(GRANOLA_LAST_SYNC_STORAGE);
         setStoredKey(k || '');
         setLastSync(ls || null);
@@ -1275,7 +1276,7 @@ function GranolaIntegration({
         setTesting(false);
         return;
       }
-      await AsyncStorage.setItem(GRANOLA_KEY_STORAGE, key);
+      await secureGranola.setKey(key);
       setStoredKey(key);
       setApiKey('');
       showToast && showToast('Granola connected', theme.ac);
@@ -1290,7 +1291,7 @@ function GranolaIntegration({
       'Disconnect Granola',
       'This removes your API key from this device and clears any pending review items. Your existing meeting log entries will stay.',
       async () => {
-        await AsyncStorage.removeItem(GRANOLA_KEY_STORAGE);
+        await secureGranola.clearKey();
         await AsyncStorage.removeItem(GRANOLA_LAST_SYNC_STORAGE);
         await AsyncStorage.removeItem(GRANOLA_PROCESSED_IDS_STORAGE);
         if (onClearReviewQueue) {
